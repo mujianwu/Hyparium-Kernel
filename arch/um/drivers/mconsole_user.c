@@ -29,6 +29,8 @@ static struct mconsole_command commands[] = {
 	{ "cad", mconsole_cad, MCONSOLE_INTR },
 	{ "stop", mconsole_stop, MCONSOLE_PROC },
 	{ "go", mconsole_go, MCONSOLE_INTR },
+	{ "suspend", mconsole_suspend, MCONSOLE_PROC },
+	{ "wake", mconsole_wake, MCONSOLE_INTR },
 	{ "log", mconsole_log, MCONSOLE_INTR },
 	{ "proc", mconsole_proc, MCONSOLE_PROC },
 	{ "stack", mconsole_stack, MCONSOLE_INTR },
@@ -125,6 +127,21 @@ int mconsole_get_request(int fd, struct mc_request *req)
 	return 1;
 }
 
+/*
+ * Darwin leaves ECONNRESET on the console socket when a client closes while
+ * a reply to it is still being sent.  The next send takes that error and
+ * sends nothing, so it is made once more.
+ */
+static ssize_t mconsole_send(int fd, const void *reply, size_t len,
+			     const struct sockaddr *to, socklen_t to_len)
+{
+	ssize_t n = sendto(fd, reply, len, 0, to, to_len);
+
+	if (n < 0 && errno == ECONNRESET)
+		n = sendto(fd, reply, len, 0, to, to_len);
+	return n;
+}
+
 int mconsole_reply_len(struct mc_request *req, const char *str, int total,
 		       int err, int more)
 {
@@ -155,8 +172,9 @@ int mconsole_reply_len(struct mc_request *req, const char *str, int total,
 
 		len = sizeof(reply) + reply.len - sizeof(reply.data);
 
-		n = sendto(req->originating_fd, &reply, len, 0,
-			   (struct sockaddr *) req->origin, req->originlen);
+		n = mconsole_send(req->originating_fd, &reply, len,
+				  (struct sockaddr *) req->origin,
+				  req->originlen);
 
 		if (n < 0)
 			return -errno;

@@ -357,6 +357,11 @@ extern void os_set_ioignore(void);
 extern void os_close_epoll_fd(void);
 extern void um_irqs_suspend(void);
 extern void um_irqs_resume(void);
+#ifdef UML_HOST_DARWIN
+extern int darwin_irq_set_notification(int fd, int notify);
+extern int os_irq_wake_pending(void);
+extern void os_irq_wake_on_input_only(int fd);
+#endif
 
 /* sigio.c */
 extern int add_sigio_fd(int fd);

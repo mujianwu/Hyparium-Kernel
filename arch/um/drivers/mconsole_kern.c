@@ -6,6 +6,7 @@
 
 #include <linux/console.h>
 #include <linux/ctype.h>
+#include <linux/delay.h>
 #include <linux/string.h>
 #include <linux/interrupt.h>
 #include <linux/list.h>
@@ -17,6 +18,7 @@
 #include <linux/sched/debug.h>
 #include <linux/proc_fs.h>
 #include <linux/slab.h>
+#include <linux/suspend.h>
 #include <linux/syscalls.h>
 #include <linux/utsname.h>
 #include <linux/socket.h>
@@ -189,6 +191,8 @@ void mconsole_proc(struct mc_request *req)
     cad - invoke the Ctrl-Alt-Del handler \n\
     stop - pause the UML; it will do nothing until it receives a 'go' \n\
     go - continue the UML after a 'stop' \n\
+    suspend - enter system suspend until the host sends 'wake' \n\
+    wake - resume a system-suspended UML \n\
     log <string> - make UML enter <string> into the kernel log\n\
     proc <file> - returns the contents of the UML's /proc/<file>\n\
     stack <pid> - returns the stack of the specified pid\n\
@@ -221,6 +225,100 @@ void mconsole_go(struct mc_request *req)
 {
 	mconsole_reply(req, "Not stopped", 1, 0);
 }
+
+#ifdef CONFIG_SUSPEND
+static struct mc_request *suspend_request;
+/* A wake arrived while the host's suspend request was in progress. */
+static bool suspend_woken;
+
+void um_suspend_notify_entered(void)
+{
+	struct mc_request *req = xchg(&suspend_request, NULL);
+
+	if (req != NULL)
+		mconsole_reply(req, "suspended", 0, 0);
+}
+
+int um_suspend_wake_requested(void)
+{
+	return READ_ONCE(suspend_woken);
+}
+
+/*
+ * The PM core gives a suspend up with -EBUSY when something gets in its way,
+ * typically a wake source of the guest's own, such as an RTC alarm, that
+ * fired while the suspend was being entered.  The host still wants the guest
+ * suspended, and a new suspend discards the wakeups signaled before it
+ * began, so the request enters it again, a few times at most.  The host's
+ * own wake ends the request instead, and so does any other failure.
+ */
+#define MCONSOLE_SUSPEND_RETRIES 3
+#define MCONSOLE_SUSPEND_RETRY_MS 50
+
+void mconsole_suspend(struct mc_request *req)
+{
+	struct mc_request *pending;
+	char response[64];
+	int retries = 0;
+	int error;
+
+	if (cmpxchg(&suspend_request, NULL, req) != NULL) {
+		mconsole_reply(req, "Suspend already in progress", 1, 0);
+		return;
+	}
+	error = pm_suspend(PM_SUSPEND_MEM);
+	while (error == -EBUSY && retries++ < MCONSOLE_SUSPEND_RETRIES &&
+	       !READ_ONCE(suspend_woken) && READ_ONCE(suspend_request) != NULL) {
+		msleep(MCONSOLE_SUSPEND_RETRY_MS);
+		if (READ_ONCE(suspend_woken))
+			break;
+		error = pm_suspend(PM_SUSPEND_MEM);
+	}
+	pending = xchg(&suspend_request, NULL);
+	WRITE_ONCE(suspend_woken, false);
+	if (pending == NULL)
+		return;
+	snprintf(response, sizeof(response), "Suspend failed: %d", error);
+	mconsole_reply(pending, response, 1, 0);
+}
+
+void mconsole_wake(struct mc_request *req)
+{
+	/*
+	 * Until the suspend has stopped interrupts, this request is answered
+	 * here rather than left on the console to end the sleep.  It ends the
+	 * suspend anyway, whether the host or the guest started it: as a
+	 * wakeup, it aborts a suspend at the PM core's next check from the
+	 * moment that suspend began, file system sync included.  A suspend the
+	 * host asked for might not have begun yet, so it also does not sleep
+	 * after a wake that arrived since the request.  A guest that is not
+	 * suspending only answers: its next suspend discards the wakeup.
+	 */
+	if (READ_ONCE(suspend_request) != NULL)
+		WRITE_ONCE(suspend_woken, true);
+	pm_system_wakeup();
+	mconsole_reply(req, "running", 0, 0);
+}
+#else
+void um_suspend_notify_entered(void)
+{
+}
+
+int um_suspend_wake_requested(void)
+{
+	return 0;
+}
+
+void mconsole_suspend(struct mc_request *req)
+{
+	mconsole_reply(req, "System suspend is not configured", 1, 0);
+}
+
+void mconsole_wake(struct mc_request *req)
+{
+	mconsole_reply(req, "running", 0, 0);
+}
+#endif
 
 void mconsole_stop(struct mc_request *req)
 {
@@ -744,6 +842,18 @@ static int __init mconsole_init(void)
 		printk(KERN_ERR "Failed to get IRQ for management console\n");
 		goto out;
 	}
+#ifdef CONFIG_SUSPEND
+	err = irq_set_irq_wake(MCONSOLE_IRQ, 1);
+	if (err < 0) {
+		printk(KERN_ERR "Failed to make management console a wake source\n");
+		um_free_irq(MCONSOLE_IRQ, (void *)sock);
+		goto out;
+	}
+#ifdef UML_HOST_DARWIN
+	/* A reset that a reply leaves on the console is not a wake. */
+	os_irq_wake_on_input_only(sock);
+#endif
+#endif
 
 	if (notify_socket != NULL) {
 		notify_socket = kstrdup(notify_socket, GFP_KERNEL);
