@@ -328,6 +328,17 @@ activate_generation(struct uml_pt_regs *registers, struct mm_id *mm_id)
 		fatal_userspace(registers, "VM activation", result);
 }
 
+/* The retry reads the active generation, and what runs before it in the fault
+ * path may have slept: Linux resolving the fault, or replaying its PTEs.
+ */
+static int retry_guest_fault(struct uml_pt_regs *registers,
+			     struct mm_id *mm_id, unsigned long address,
+			     int execute, int write)
+{
+	activate_generation(registers, mm_id);
+	return darwin_uml_vm_retry_fault(address, execute, write);
+}
+
 static int floating_point_signal_code(unsigned int syndrome)
 {
 	if (!(syndrome & DARWIN_UML_FLOATING_POINT_TFV))
@@ -461,14 +472,18 @@ void userspace(struct uml_pt_regs *registers)
 			unsigned long fault = FAULT_ADDRESS(registers->faultinfo);
 			int retry;
 
-			/* A valid 4 KiB Linux PTE may still be an unmaterialized
-			 * quarter of a 16 KiB Darwin VM slot.  Force all four PTEs
-			 * into the shadow MMU before asking Linux to resolve a real
-			 * guest page fault.
+			/* A PTE which already grants the access is only missing from
+			 * the shadow MMU: replay it and retry without a Linux fault.
+			 * Anything else is a real guest page fault, which Linux must
+			 * resolve before there is a mapping worth replaying; all but
+			 * a handful in a million demand-paging faults are that kind,
+			 * and the replay in front of each was wasted.
 			 */
-			if (fault >= 4096 && uml_darwin_guest_range(fault, 1)) {
+			if (fault >= 4096 && uml_darwin_guest_range(fault, 1) &&
+			    current_mm_access_granted(fault,
+					FAULT_WRITE(registers->faultinfo))) {
 				current_mm_force_sync(fault);
-				retry = darwin_uml_vm_retry_fault(fault,
+				retry = retry_guest_fault(registers, mm_id, fault,
 					FAULT_EXECUTE(registers->faultinfo),
 					FAULT_WRITE(registers->faultinfo));
 				if (retry < 0)
@@ -484,7 +499,8 @@ void userspace(struct uml_pt_regs *registers)
 					if (current_mm_prefault_host_slot(fault, 1) < 0)
 						fatal_userspace(registers,
 							"mixed-slot COW prefault", -1);
-					retry = darwin_uml_vm_retry_fault(fault, 0, 1);
+					retry = retry_guest_fault(registers, mm_id,
+								  fault, 0, 1);
 					if (retry < 0)
 						fatal_userspace(registers,
 							"mixed-slot write retry", retry);
@@ -514,7 +530,8 @@ void userspace(struct uml_pt_regs *registers)
 				 * hardware post-store breakpoint path.
 				 */
 				if (write) {
-					retry = darwin_uml_vm_retry_fault(fault, 0, 1);
+					retry = retry_guest_fault(registers, mm_id,
+								  fault, 0, 1);
 					if (retry < 0)
 						fatal_userspace(registers,
 							"resolved write retry", retry);
