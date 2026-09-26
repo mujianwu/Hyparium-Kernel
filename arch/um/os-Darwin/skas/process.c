@@ -409,7 +409,7 @@ void userspace(struct uml_pt_regs *registers)
 		 * user mode; do the equivalent explicitly before both guest execution
 		 * and the syscall entry which follows it.
 		 */
-		unblock_signals();
+		darwin_unblock_signals_trace();
 
 		current_mm_sync();
 		/* The active mapping generation is the process's live address space. Linux
