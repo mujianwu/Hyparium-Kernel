@@ -95,6 +95,8 @@ static const struct virtsnd_a2v_rate g_a2v_rate_map[] = {
 };
 
 static int virtsnd_pcm_sync_stop(struct snd_pcm_substream *substream);
+static int virtsnd_pcm_flush(struct virtio_pcm_substream *vss);
+static int virtsnd_pcm_release(struct virtio_pcm_substream *vss);
 
 /**
  * virtsnd_pcm_open() - Open the PCM substream.
@@ -216,14 +218,11 @@ static int virtsnd_pcm_hw_params(struct snd_pcm_substream *substream,
 				 struct snd_pcm_hw_params *hw_params)
 {
 	struct virtio_pcm_substream *vss = snd_pcm_substream_chip(substream);
-	struct virtio_device *vdev = vss->snd->vdev;
 	int rc;
 
-	if (virtsnd_pcm_msg_pending_num(vss)) {
-		dev_err(&vdev->dev, "SID %u: invalid I/O queue state\n",
-			vss->sid);
-		return -EBADFD;
-	}
+	rc = virtsnd_pcm_flush(vss);
+	if (rc)
+		return rc;
 
 	rc = virtsnd_pcm_dev_set_params(vss, params_buffer_bytes(hw_params),
 					params_period_bytes(hw_params),
@@ -254,8 +253,8 @@ static int virtsnd_pcm_hw_free(struct snd_pcm_substream *substream)
 {
 	struct virtio_pcm_substream *vss = snd_pcm_substream_chip(substream);
 
-	/* If the queue is flushed, we can safely free the messages here. */
-	if (!virtsnd_pcm_msg_pending_num(vss))
+	/* Once the queue is flushed, the messages can be freed here. */
+	if (!virtsnd_pcm_flush(vss))
 		virtsnd_pcm_msg_free(vss);
 
 	return 0;
@@ -271,23 +270,19 @@ static int virtsnd_pcm_hw_free(struct snd_pcm_substream *substream)
 static int virtsnd_pcm_prepare(struct snd_pcm_substream *substream)
 {
 	struct virtio_pcm_substream *vss = snd_pcm_substream_chip(substream);
-	struct virtio_device *vdev = vss->snd->vdev;
 	struct virtio_snd_msg *msg;
+	int rc;
 
 	if (!vss->suspended) {
-		if (virtsnd_pcm_msg_pending_num(vss)) {
-			dev_err(&vdev->dev, "SID %u: invalid I/O queue state\n",
-				vss->sid);
-			return -EBADFD;
-		}
+		rc = virtsnd_pcm_flush(vss);
+		if (rc)
+			return rc;
 
 		vss->buffer_bytes = snd_pcm_lib_buffer_bytes(substream);
-		vss->hw_ptr = 0;
 	} else {
 		struct snd_pcm_runtime *runtime = substream->runtime;
 		unsigned int buffer_bytes = snd_pcm_lib_buffer_bytes(substream);
 		unsigned int period_bytes = snd_pcm_lib_period_bytes(substream);
-		int rc;
 
 		rc = virtsnd_pcm_dev_set_params(vss, buffer_bytes, period_bytes,
 						runtime->channels,
@@ -296,6 +291,14 @@ static int virtsnd_pcm_prepare(struct snd_pcm_substream *substream)
 			return rc;
 	}
 
+	/*
+	 * The ALSA core restarts the substream at the beginning of the buffer
+	 * after a prepare, and so does the indirect PCM state below. The
+	 * position of the first I/O message must restart there too, also on
+	 * resume: the position the substream had when it was suspended points
+	 * into the middle of the restarted buffer.
+	 */
+	vss->hw_ptr = 0;
 	vss->xfer_xrun = false;
 	vss->suspended = false;
 	vss->msg_count = 0;
@@ -390,15 +393,50 @@ static int virtsnd_pcm_trigger(struct snd_pcm_substream *substream, int command)
 static int virtsnd_pcm_sync_stop(struct snd_pcm_substream *substream)
 {
 	struct virtio_pcm_substream *vss = snd_pcm_substream_chip(substream);
-	struct virtio_snd *snd = vss->snd;
-	struct virtio_snd_msg *msg;
-	unsigned int js = msecs_to_jiffies(virtsnd_msg_timeout_ms);
-	int rc;
 
 	cancel_work_sync(&vss->elapsed_period);
 
 	if (!vss->stopped)
 		return 0;
+
+	return virtsnd_pcm_release(vss);
+}
+
+/**
+ * virtsnd_pcm_flush() - Take back the I/O messages of a substream that was
+ *                       not stopped.
+ * @vss: VirtIO PCM substream.
+ *
+ * Periods written before a start are queued on the device as well, and the
+ * ALSA core neither stops nor synchronizes a substream it drops or prepares
+ * again without having started it, so its messages can still be pending when
+ * it is prepared or its parameters change. Release them on the device rather
+ * than refuse the substream.
+ *
+ * Context: Process context.
+ * Return: 0 on success, -errno on failure.
+ */
+static int virtsnd_pcm_flush(struct virtio_pcm_substream *vss)
+{
+	if (!virtsnd_pcm_msg_pending_num(vss))
+		return 0;
+
+	return virtsnd_pcm_release(vss);
+}
+
+/**
+ * virtsnd_pcm_release() - Release the substream on the device side.
+ * @vss: VirtIO PCM substream.
+ *
+ * Context: Process context. Takes and releases the VirtIO substream spinlock.
+ * Return: 0 on success, -errno on failure.
+ */
+static int virtsnd_pcm_release(struct virtio_pcm_substream *vss)
+{
+	struct virtio_snd *snd = vss->snd;
+	struct virtio_snd_msg *msg;
+	unsigned int js = msecs_to_jiffies(virtsnd_msg_timeout_ms);
+	int rc;
 
 	msg = virtsnd_pcm_ctl_msg_alloc(vss, VIRTIO_SND_R_PCM_RELEASE,
 					GFP_KERNEL);
@@ -428,6 +466,51 @@ static int virtsnd_pcm_sync_stop(struct snd_pcm_substream *substream)
 	vss->stopped = false;
 
 	return 0;
+}
+
+/**
+ * virtsnd_pcm_suspend() - Release the stream of a substream on the device side
+ *                         before a system suspend.
+ * @vss: VirtIO PCM substream.
+ *
+ * The ALSA core stops a running substream through its trigger and then
+ * synchronizes it, which releases it on the device and marks it suspended. A
+ * substream that was prepared, paused or in an xrun is only marked suspended
+ * in the core: its stream stays on the device, stopped or prepared and with
+ * the periods already written to it, while the driver neither marks it
+ * suspended nor forgets those messages. The suspend of the virtio device
+ * that follows does not reset it: the back-end resets a device whose rings
+ * are disabled when it holds requests, and keeps its streams otherwise. The
+ * restarted substream then met either a device that did not know its stream
+ * and refused to release it, or a stopped stream that refused its parameters
+ * and its prepare, and could not be recovered, nor, for a paused one, opened
+ * again.
+ *
+ * Release the stream while the control queue still works. The device then
+ * holds no request when its rings are disabled, whatever the back-end does
+ * with the device, and the next prepare, or the next open, configures the
+ * stream again.
+ *
+ * Context: Process context. Takes and releases the VirtIO substream spinlock.
+ */
+void virtsnd_pcm_suspend(struct virtio_pcm_substream *vss)
+{
+	struct snd_pcm_runtime *runtime = vss->substream->runtime;
+
+	if (!runtime || runtime->state != SNDRV_PCM_STATE_SUSPENDED ||
+	    vss->suspended)
+		return;
+
+	vss->stopped = true;
+	if (virtsnd_pcm_sync_stop(vss->substream))
+		dev_warn(&vss->snd->vdev->dev,
+			 "SID %u: failed to release the stream for the suspend\n",
+			 vss->sid);
+
+	scoped_guard(spinlock_irqsave, &vss->lock)
+		vss->msg_count = 0;
+	vss->stopped = false;
+	vss->suspended = true;
 }
 
 /**
