@@ -16,6 +16,13 @@
 
 #define LINE_BUFSIZE 4096
 
+/*
+ * How long a console write waits for the output a line has queued to reach
+ * the host, and how long the exitcalls wait for it before closing the lines.
+ */
+#define LINE_CONSOLE_DRAIN_MS 1000
+#define LINE_EXIT_DRAIN_MS 2000
+
 static irqreturn_t line_interrupt(int irq, void *data)
 {
 	struct chan *chan = data;
@@ -87,17 +94,6 @@ static int buffer_data(struct line *line, const u8 *buf, size_t len)
 {
 	int end, room;
 
-	if (line->buffer == NULL) {
-		line->buffer = kmalloc(LINE_BUFSIZE, GFP_ATOMIC);
-		if (line->buffer == NULL) {
-			printk(KERN_ERR "buffer_data - atomic allocation "
-			       "failed\n");
-			return 0;
-		}
-		line->head = line->buffer;
-		line->tail = line->buffer;
-	}
-
 	room = write_room(line);
 	len = (len > room) ? room : len;
 
@@ -163,6 +159,44 @@ static int flush_buffer(struct line *line)
 
 	line->head += n;
 	return line->head == line->tail;
+}
+
+/*
+ * Writes the ring out, waiting for the host channel to take more until the
+ * ring is empty, the channel fails, or os_nsecs() passes deadline. A host
+ * channel takes less than a write offers whenever its reader falls behind,
+ * and the ring then holds the rest of what the line accepted.
+ *
+ * Must be called while holding line->lock!
+ */
+static void drain_buffer(struct line *line, long long deadline)
+{
+	long long left;
+
+	while (flush_buffer(line) == 0) {
+		left = deadline - os_nsecs();
+		if (left <= 0)
+			return;
+		if (wait_chan_writable(line->chan_out,
+				       (left + NSEC_PER_MSEC - 1) /
+				       NSEC_PER_MSEC) < 0)
+			return;
+	}
+}
+
+/*
+ * Console text goes out behind what the line has queued, rather than through
+ * the middle of a write the host channel took only part of.
+ */
+void line_console_write(struct line *line, const char *string,
+			unsigned int len)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&line->lock, flags);
+	drain_buffer(line, os_nsecs() + LINE_CONSOLE_DRAIN_MS * NSEC_PER_MSEC);
+	console_write_chan(line->chan_out, string, len);
+	spin_unlock_irqrestore(&line->lock, flags);
 }
 
 void line_flush_buffer(struct tty_struct *tty)
@@ -288,10 +322,40 @@ int line_setup_irq(int fd, int input, int output, struct line *line, void *data)
 	return 0;
 }
 
+/*
+ * A line's ring is allocated when the line first opens and kept, so a write,
+ * which runs with the line's lock held, never allocates. write_room() then
+ * reports only room the ring has, which the line discipline relies on: it
+ * writes a character it has room for without checking what write() returns.
+ */
+static int line_alloc_buffer(struct line *line)
+{
+	unsigned long flags;
+	u8 *buffer;
+
+	if (line->buffer)
+		return 0;
+
+	buffer = kmalloc(LINE_BUFSIZE, GFP_KERNEL);
+	if (!buffer)
+		return -ENOMEM;
+
+	spin_lock_irqsave(&line->lock, flags);
+	line->buffer = buffer;
+	line->head = buffer;
+	line->tail = buffer;
+	spin_unlock_irqrestore(&line->lock, flags);
+	return 0;
+}
+
 static int line_activate(struct tty_port *port, struct tty_struct *tty)
 {
 	int ret;
 	struct line *line = tty->driver_data;
+
+	ret = line_alloc_buffer(line);
+	if (ret)
+		return ret;
 
 	ret = enable_chan(line);
 	if (ret)
@@ -361,12 +425,23 @@ void line_hangup(struct tty_struct *tty)
 	tty_port_hangup(&line->port);
 }
 
+/*
+ * A write returns once the line has queued it, so the output a task wrote
+ * just before the machine stops reaches the host only if the lines deliver
+ * their rings before they close.
+ */
 void close_lines(struct line *lines, int nlines)
 {
+	long long deadline = os_nsecs() + LINE_EXIT_DRAIN_MS * NSEC_PER_MSEC;
+	unsigned long flags;
 	int i;
 
-	for(i = 0; i < nlines; i++)
+	for (i = 0; i < nlines; i++) {
+		spin_lock_irqsave(&lines[i].lock, flags);
+		drain_buffer(&lines[i], deadline);
+		spin_unlock_irqrestore(&lines[i].lock, flags);
 		close_chan(&lines[i]);
+	}
 }
 
 int setup_one_line(struct line *lines, int n, char *init,

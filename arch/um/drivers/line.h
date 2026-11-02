@@ -47,8 +47,8 @@ struct line {
 	/* Yes, this is a real circular buffer.
 	 * XXX: And this should become a struct kfifo!
 	 *
-	 * buffer points to a buffer allocated on demand, of length
-	 * LINE_BUFSIZE, head to the start of the ring, tail to the end.*/
+	 * buffer points to a buffer allocated when the line first opens, of
+	 * length LINE_BUFSIZE, head to the start of the ring, tail to the end.*/
 	u8 *buffer;
 	u8 *head;
 	u8 *tail;
@@ -69,6 +69,8 @@ extern int line_setup(char **conf, unsigned nlines, char **def,
 extern ssize_t line_write(struct tty_struct *tty, const u8 *buf, size_t len);
 extern unsigned int line_chars_in_buffer(struct tty_struct *tty);
 extern void line_flush_buffer(struct tty_struct *tty);
+extern void line_console_write(struct line *line, const char *string,
+			       unsigned int len);
 extern void line_flush_chars(struct tty_struct *tty);
 extern unsigned int line_write_room(struct tty_struct *tty);
 extern void line_throttle(struct tty_struct *tty);
