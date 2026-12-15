@@ -9,6 +9,7 @@
 #include <linux/delay.h>
 #include <linux/string.h>
 #include <linux/interrupt.h>
+#include <linux/kstrtox.h>
 #include <linux/ktime.h>
 #include <linux/list.h>
 #include <linux/mm.h>
@@ -1051,28 +1052,49 @@ static int __init mount_proc(void)
  */
 static char *notify_socket = NULL;
 
+/*
+ * A connected datagram socket that the process starting the kernel passed in
+ * (mconsole.fd=), on which the console is then served instead of a socket of
+ * its own; -1 without one.  The process owns the descriptor.
+ */
+static int passed_socket = -1;
+
 static int __init mconsole_init(void)
 {
 	/* long to avoid size mismatch warnings from gcc */
-	long sock;
+	long sock = -1;
+	bool passed = false;
 	int err;
 	char file[UNIX_PATH_MAX];
 
 	mount_proc();
 
-	if (umid_file_name("mconsole", file, sizeof(file)))
-		return -1;
-	snprintf(mconsole_socket_name, sizeof(file), "%s", file);
+	if (passed_socket >= 0) {
+		err = mconsole_take_socket(passed_socket);
+		if (err) {
+			printk(KERN_ERR "mconsole: descriptor %d is no console socket (%d)\n",
+			       passed_socket, err);
+		} else {
+			sock = passed_socket;
+			passed = true;
+		}
+	}
+	if (!passed) {
+		if (umid_file_name("mconsole", file, sizeof(file)))
+			return -1;
+		snprintf(mconsole_socket_name, sizeof(file), "%s", file);
 
-	sock = os_create_unix_socket(file, sizeof(file), 1);
-	if (sock < 0) {
-		printk(KERN_ERR "Failed to initialize management console\n");
-		return 1;
+		sock = os_create_unix_socket(file, sizeof(file), 1);
+		if (sock < 0) {
+			printk(KERN_ERR "Failed to initialize management console\n");
+			return 1;
+		}
 	}
 	if (os_set_fd_block(sock, 0))
 		goto out;
 
-	register_reboot_notifier(&reboot_notifier);
+	if (!passed)
+		register_reboot_notifier(&reboot_notifier);
 
 	err = um_request_irq(MCONSOLE_IRQ, sock, IRQ_READ, mconsole_interrupt,
 			     IRQF_SHARED, "mconsole", (void *)sock);
@@ -1093,6 +1115,16 @@ static int __init mconsole_init(void)
 #endif
 #endif
 
+	if (passed) {
+		/* A notification names the console's own socket: here is none. */
+		notify_socket = NULL;
+		/* The host sends nothing before the greeting. */
+		mconsole_greet(sock);
+		printk(KERN_INFO "mconsole (version %d) initialized on the host's socket\n",
+		       MCONSOLE_VERSION_ID);
+		return 0;
+	}
+
 	if (notify_socket != NULL) {
 		notify_socket = kstrdup(notify_socket, GFP_KERNEL);
 		if (notify_socket != NULL)
@@ -1108,7 +1140,9 @@ static int __init mconsole_init(void)
 	return 0;
 
  out:
-	os_close_file(sock);
+	/* The passed descriptor stays the host's to close. */
+	if (!passed)
+		os_close_file(sock);
 	return 1;
 }
 
@@ -1175,6 +1209,23 @@ static int mconsole_setup(char *str)
 }
 
 __setup("mconsole=", mconsole_setup);
+
+static int __init mconsole_fd_setup(char *str)
+{
+	if (kstrtoint(str, 10, &passed_socket) || passed_socket < 0) {
+		printk(KERN_ERR "mconsole.fd= takes a descriptor number\n");
+		passed_socket = -1;
+	}
+	return 1;
+}
+
+__setup("mconsole.fd=", mconsole_fd_setup);
+
+__uml_help(mconsole_fd_setup,
+"mconsole.fd=<descriptor>\n"
+"    Serves the management console on a connected datagram socket that the\n"
+"    process starting the kernel passes in, instead of a socket of its own.\n\n"
+);
 
 __uml_help(mconsole_setup,
 "mconsole=notify:<socket>\n"

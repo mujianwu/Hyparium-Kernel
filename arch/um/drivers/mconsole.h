@@ -17,6 +17,12 @@
 #define MCONSOLE_MAGIC (0xcafebabe)
 #define MCONSOLE_MAX_DATA (512)
 #define MCONSOLE_VERSION 2
+/*
+ * The version spoken on a socket the host passed in (mconsole.fd=): a request
+ * is followed by an identifier, which every reply to it carries after its
+ * header, so the host tells the replies to its requests apart on one socket.
+ */
+#define MCONSOLE_VERSION_ID 3
 
 struct mconsole_request {
 	u32 magic;
@@ -29,6 +35,15 @@ struct mconsole_reply {
 	u32 err;
 	u32 more;
 	u32 len;
+	char data[MCONSOLE_MAX_DATA];
+};
+
+/* A reply on a socket the host passed in. */
+struct mconsole_id_reply {
+	u32 err;
+	u32 more;
+	u32 len;
+	u32 id;
 	char data[MCONSOLE_MAX_DATA];
 };
 
@@ -60,6 +75,13 @@ struct mc_request
 	int originating_fd;
 	unsigned int originlen;
 	unsigned char origin[128];			/* sockaddr_un */
+
+	/*
+	 * Set for a request from the socket the host passed in, which is
+	 * connected: its replies need no address and carry its identifier.
+	 */
+	int passed;
+	u32 id;
 
 	struct mconsole_request request;
 	struct mconsole_command *cmd;
@@ -97,6 +119,8 @@ extern void mconsole_trim(struct mc_request *req);
 extern void mconsole_sync(struct mc_request *req);
 
 extern int mconsole_get_request(int fd, struct mc_request *req);
+extern int mconsole_take_socket(int fd);
+extern void mconsole_greet(int fd);
 extern int mconsole_notify(char *sock_name, int type, const void *data,
 			   int len);
 extern char *mconsole_notify_socket(void);

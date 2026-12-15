@@ -5,6 +5,7 @@
  */
 
 #include <errno.h>
+#include <stddef.h>
 #include <string.h>
 #include <unistd.h>
 #include <sys/socket.h>
@@ -50,7 +51,7 @@ static int mconsole_reply_v0(struct mc_request *req, char *reply)
 	iov.iov_base = reply;
 	iov.iov_len = strlen(reply);
 
-	msg.msg_name = &(req->origin);
+	msg.msg_name = req->passed ? NULL : &(req->origin);
 	msg.msg_namelen = req->originlen;
 	msg.msg_iov = &iov;
 	msg.msg_iovlen = 1;
@@ -59,6 +60,31 @@ static int mconsole_reply_v0(struct mc_request *req, char *reply)
 	msg.msg_flags = 0;
 
 	return sendmsg(req->originating_fd, &msg, 0);
+}
+
+/* The socket the host passed in, or -1 while the console has its own. */
+static int host_socket = -1;
+
+/*
+ * Serve the console on @fd, which must be a connected datagram socket.  The
+ * caller still owns the descriptor.
+ */
+int mconsole_take_socket(int fd)
+{
+	struct sockaddr_storage peer;
+	socklen_t len = sizeof(peer);
+	socklen_t type_len;
+	int type;
+
+	type_len = sizeof(type);
+	if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &type_len) < 0 ||
+	    getpeername(fd, (struct sockaddr *) &peer, &len) < 0)
+		return -errno;
+	/* The host's end of the pair is a Unix socket too. */
+	if (type != SOCK_DGRAM || peer.ss_family != AF_UNIX)
+		return -EINVAL;
+	host_socket = fd;
+	return 0;
 }
 
 static struct mconsole_command *mconsole_parse(struct mc_request *req)
@@ -85,11 +111,36 @@ static struct mconsole_command *mconsole_parse(struct mc_request *req)
 
 int mconsole_get_request(int fd, struct mc_request *req)
 {
-	int len;
+	int len, version;
 
-	req->originlen = sizeof(req->origin);
-	req->len = recvfrom(fd, &req->request, sizeof(req->request), 0,
-			    (struct sockaddr *) req->origin, &req->originlen);
+	req->passed = fd == host_socket;
+	req->id = 0;
+	if (req->passed) {
+		struct iovec iov[] = {
+			{ &req->request, sizeof(req->request) },
+			{ &req->id, sizeof(req->id) },
+		};
+		struct msghdr msg = { .msg_iov = iov, .msg_iovlen = 2 };
+
+		req->originlen = 0;
+		req->len = recvmsg(fd, &msg, 0);
+		/*
+		 * A request here is whole, with an identifier that a request
+		 * has: the greeting's is zero.  Anything else is no request of
+		 * the host's, and has nothing to be answered under.
+		 */
+		if (req->len < 0 || (msg.msg_flags & MSG_TRUNC) ||
+		    req->len != (int) (sizeof(req->request) + sizeof(req->id)) ||
+		    req->id == 0)
+			return 0;
+		/* The identifier is no part of the request. */
+		req->len = sizeof(req->request);
+	} else {
+		req->originlen = sizeof(req->origin);
+		req->len = recvfrom(fd, &req->request, sizeof(req->request), 0,
+				    (struct sockaddr *) req->origin,
+				    &req->originlen);
+	}
 	if (req->len < 0)
 		return 0;
 
@@ -115,9 +166,16 @@ int mconsole_get_request(int fd, struct mc_request *req)
 		mconsole_reply(req, "Request too large", 1, 0);
 		return 0;
 	}
-	if (req->request.version != MCONSOLE_VERSION) {
-		mconsole_reply(req, "This driver only supports version "
+	version = req->passed ? MCONSOLE_VERSION_ID : MCONSOLE_VERSION;
+	if (req->request.version != version) {
+		mconsole_reply(req, req->passed ?
+			       "This socket only supports version "
+			       STRING(MCONSOLE_VERSION_ID) " clients" :
+			       "This driver only supports version "
 			       STRING(MCONSOLE_VERSION) " clients", 1, 0);
+		/* Upstream's console goes on to run the command. */
+		if (req->passed)
+			return 0;
 	}
 
 	req->request.data[req->request.len] = '\0';
@@ -138,11 +196,30 @@ int mconsole_get_request(int fd, struct mc_request *req)
 static ssize_t mconsole_send(int fd, const void *reply, size_t len,
 			     const struct sockaddr *to, socklen_t to_len)
 {
-	ssize_t n = sendto(fd, reply, len, 0, to, to_len);
+	/* A connected socket, as the passed one is, takes no address. */
+	ssize_t n = to ? sendto(fd, reply, len, 0, to, to_len) :
+			 send(fd, reply, len, 0);
 
 	if (n < 0 && errno == ECONNRESET)
-		n = sendto(fd, reply, len, 0, to, to_len);
+		n = to ? sendto(fd, reply, len, 0, to, to_len) :
+			 send(fd, reply, len, 0);
 	return n;
+}
+
+/*
+ * Tells the host that this kernel serves the socket it passed in.  The
+ * greeting is a reply to no request: the host's identifiers start at one.
+ */
+void mconsole_greet(int fd)
+{
+	struct mconsole_id_reply reply = {
+		.len = sizeof("console"),
+		.data = "console",
+	};
+
+	mconsole_send(fd, &reply,
+		      offsetof(struct mconsole_id_reply, data) + reply.len,
+		      NULL, 0);
 }
 
 int mconsole_reply_len(struct mc_request *req, const char *str, int total,
@@ -153,30 +230,41 @@ int mconsole_reply_len(struct mc_request *req, const char *str, int total,
 	 * make it global and serialize access to it, but there are a
 	 * ton of callers to this function.
 	 */
-	struct mconsole_reply reply;
+	union {
+		struct mconsole_reply plain;
+		struct mconsole_id_reply tagged;
+	} reply;
+	/* The two layouts start alike; only the text moves. */
+	char *data = req->passed ? reply.tagged.data : reply.plain.data;
+	const size_t header = data - (char *) &reply;
+	const struct sockaddr *to = req->passed ?
+		NULL : (struct sockaddr *) req->origin;
 	int len, n;
 
 	do {
-		reply.err = err;
+		reply.plain.err = err;
 
 		/* err can only be true on the first packet */
 		err = 0;
 
 		len = MIN(total, MCONSOLE_MAX_DATA - 1);
 
-		if (len == total) reply.more = more;
-		else reply.more = 1;
+		if (len == total)
+			reply.plain.more = more;
+		else
+			reply.plain.more = 1;
 
-		memcpy(reply.data, str, len);
-		reply.data[len] = '\0';
+		if (req->passed)
+			reply.tagged.id = req->id;
+		memcpy(data, str, len);
+		data[len] = '\0';
 		total -= len;
 		str += len;
-		reply.len = len + 1;
+		reply.plain.len = len + 1;
 
-		len = sizeof(reply) + reply.len - sizeof(reply.data);
+		len = header + reply.plain.len;
 
-		n = mconsole_send(req->originating_fd, &reply, len,
-				  (struct sockaddr *) req->origin,
+		n = mconsole_send(req->originating_fd, &reply, len, to,
 				  req->originlen);
 
 		if (n < 0)
