@@ -505,6 +505,16 @@ int virtio_gpu_execbuffer_ioctl(struct drm_device *dev, void *data,
 
 	virtio_gpu_create_context(dev, file);
 
+	/*
+	 * The context's own timeline, when it has one and no ring is named.
+	 * It is set under context_lock before context_created, and
+	 * virtio_gpu_create_context() has just taken that lock, so the read
+	 * is ordered after the write.
+	 */
+	if (!(exbuf->flags & VIRTGPU_EXECBUF_RING_IDX) &&
+	    vfpriv->implicit_fence_ctx)
+		fence_ctx = vfpriv->implicit_fence_ctx;
+
 	ret = virtio_gpu_init_submit(&submit, exbuf, dev, file,
 				     fence_ctx, ring_idx);
 	if (ret)

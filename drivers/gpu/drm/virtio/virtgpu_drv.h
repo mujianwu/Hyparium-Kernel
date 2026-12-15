@@ -386,6 +386,7 @@ struct virtio_gpu_device {
 	bool has_host_visible;
 	bool has_context_init;
 	bool has_uml_memory_report;
+	bool has_uml_virgl_ctx_fence;
 	bool has_uml_color;
 	bool has_uml_scanout_10bit;
 	struct virtio_shm_region host_visible_region;
@@ -426,6 +427,11 @@ struct virtio_gpu_fpriv {
 	bool context_created;
 	uint32_t num_rings;
 	uint64_t base_fence_ctx;
+	/*
+	 * The timeline of the fences of this file's submissions that name no
+	 * ring, or 0 when they are on the device's (virgl_ctx_fence).
+	 */
+	uint64_t implicit_fence_ctx;
 	uint64_t ring_idx_mask;
 	struct mutex context_lock;
 	char debug_name[DEBUG_NAME_MAX_LEN];

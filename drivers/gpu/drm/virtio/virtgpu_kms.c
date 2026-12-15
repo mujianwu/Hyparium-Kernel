@@ -210,6 +210,9 @@ int virtio_gpu_init(struct virtio_device *vdev, struct drm_device *dev)
 	if (virtio_has_feature(vgdev->vdev, VIRTIO_GPU_F_UML_MEMORY_REPORT))
 		vgdev->has_uml_memory_report = true;
 
+	if (virtio_has_feature(vgdev->vdev, VIRTIO_GPU_F_UML_VIRGL_CTX_FENCE))
+		vgdev->has_uml_virgl_ctx_fence = true;
+
 	/*
 	 * The bits are in the feature table only when the option is on, and
 	 * asking the core about one that is not in it is a bug.
@@ -232,9 +235,10 @@ int virtio_gpu_init(struct virtio_device *vdev, struct drm_device *dev)
 		 vgdev->has_resource_blob ? '+' : '-',
 		 vgdev->has_host_visible ? '+' : '-');
 
-	DRM_INFO("features: %ccontext_init %cmemory_report\n",
+	DRM_INFO("features: %ccontext_init %cmemory_report %cvirgl_ctx_fence\n",
 		 vgdev->has_context_init ? '+' : '-',
-		 vgdev->has_uml_memory_report ? '+' : '-');
+		 vgdev->has_uml_memory_report ? '+' : '-',
+		 vgdev->has_uml_virgl_ctx_fence ? '+' : '-');
 	if (IS_ENABLED(CONFIG_DRM_VIRTIO_GPU_UML_COLOR))
 		DRM_INFO("features: %ccolor %cscanout_10bit\n",
 			 vgdev->has_uml_color ? '+' : '-',

@@ -79,6 +79,24 @@ static void virtio_gpu_create_context_locked(struct virtio_gpu_device *vgdev,
 		get_task_comm(thread, current);
 		virtio_gpu_name_context_owner(name, sizeof(name), thread);
 	}
+	/*
+	 * A Virgl context that named no rings keeps the fences of its
+	 * submissions on a timeline of its own, so that the host may answer
+	 * another context's fence before an earlier fence of this one
+	 * (VIRTIO_GPU_F_UML_VIRGL_CTX_FENCE). A context that names rings
+	 * (Venus) has them, and every other context stays on the device's.
+	 */
+	if (vgdev->has_uml_virgl_ctx_fence && !vfpriv->num_rings) {
+		switch (vfpriv->context_init &
+			VIRTIO_GPU_CONTEXT_INIT_CAPSET_ID_MASK) {
+		case 0:
+		case VIRTIO_GPU_CAPSET_VIRGL:
+		case VIRTIO_GPU_CAPSET_VIRGL2:
+			vfpriv->implicit_fence_ctx = dma_fence_context_alloc(1);
+			break;
+		}
+	}
+
 	virtio_gpu_cmd_context_create(vgdev, vfpriv->ctx_id,
 				      vfpriv->context_init, strlen(name),
 				      name);
