@@ -371,7 +371,7 @@ void darwin_cpu_relax(void)
 	 * and prevents an RCU grace period from completing.
 	 *
 	 * Only enter Linux interrupt code when local IRQs are enabled.  Throttle the
-	 * timer check because every call reads the monotonic clock, while keeping IPI
+	 * timer check because every call reads the host clock, while keeping IPI
 	 * service immediate.  Each index has exactly one fixed carrier writer.
 	 */
 	if (!um_get_signals())

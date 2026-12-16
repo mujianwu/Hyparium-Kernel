@@ -36,6 +36,11 @@ int main(int argc, char **argv, char **envp)
 	int error;
 	int result;
 
+	/* Publish the timebase before starting Linux or any vCPU carrier. */
+	if (darwin_clock_init()) {
+		os_warn("Darwin UML: could not initialize the host clock\n");
+		return 2;
+	}
 	install_fatal_handler(SIGINT);
 	install_fatal_handler(SIGTERM);
 	change_sig(SIGPIPE, 0);

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 
 #include <errno.h>
+#include <mach/mach_time.h>
 #include <pthread.h>
 #include <signal.h>
 #include <string.h>
@@ -44,6 +45,7 @@ struct darwin_cpu_timer {
 };
 
 static struct darwin_cpu_timer cpu_timers[CONFIG_NR_CPUS];
+static mach_timebase_info_data_t poll_timebase;
 
 static struct darwin_cpu_timer *timer_for_cpu(int cpu)
 {
@@ -63,6 +65,39 @@ long long os_persistent_clock_emulation(void)
 
 	clock_gettime(CLOCK_REALTIME, &time);
 	return timespec_to_ns(&time);
+}
+
+/* The guest's clocksource and scheduler clock read os_nsecs(), which follows
+ * the host's adjusted clock, so guest time keeps the host's rate: a guest has
+ * no NTP of its own.  The timer poll, the idle wait and the IRQ dispatch
+ * read the Darwin continuous clock instead, which is cheaper to read.  They
+ * compare it only with deadlines made from it, and the guest hands them
+ * delays, not instants, so a rate difference moves an expiry by that
+ * fraction of the delay and an expiry that comes early is re-armed by the
+ * clock event for the rest.  Nothing converts one of the clocks to the other.
+ */
+int darwin_clock_init(void)
+{
+	if (mach_timebase_info(&poll_timebase) != KERN_SUCCESS ||
+	    !poll_timebase.numer || !poll_timebase.denom)
+		return -EINVAL;
+	return 0;
+}
+
+unsigned long long darwin_poll_nsecs(void)
+{
+	unsigned long long ticks = mach_continuous_time();
+	unsigned long long numer = poll_timebase.numer;
+	unsigned long long denom = poll_timebase.denom;
+	unsigned long long scaled;
+
+	if (__builtin_expect(!denom, 0))
+		panic("Darwin: the poll clock is read before darwin_clock_init()");
+	if (!__builtin_mul_overflow(ticks, numer, &scaled))
+		return scaled / denom;
+
+	/* A long host uptime can overflow the product before division. */
+	return ticks / denom * numer + (ticks % denom) * numer / denom;
 }
 
 long long os_nsecs(void)
@@ -91,7 +126,7 @@ static int set_timer(int cpu, unsigned long long nsecs, int periodic)
 	unsigned long long usecs = (nsecs + 999) / 1000;
 
 	state->delay_ns = nsecs;
-	state->deadline_ns = (unsigned long long)os_nsecs() + nsecs;
+	state->deadline_ns = darwin_poll_nsecs() + nsecs;
 	state->active = 1;
 	state->periodic = periodic;
 	if (usecs == 0)
@@ -131,7 +166,7 @@ void os_timer_disable(int cpu)
 void darwin_timer_enable_cooperative(void)
 {
 	struct itimerval timer = { };
-	unsigned long long now = (unsigned long long)os_nsecs();
+	unsigned long long now = darwin_poll_nsecs();
 	int cpu;
 
 	/* ITIMER_REAL is process-directed on Darwin and can remain associated
@@ -175,7 +210,7 @@ void darwin_timer_poll(struct uml_pt_regs *registers)
 	state = timer_for_cpu(cpu);
 	if (!darwin_timers_cooperative() || !state->active)
 		return;
-	now = (unsigned long long)os_nsecs();
+	now = darwin_poll_nsecs();
 	if (consume_expired_timer(state, now)) {
 		int previous = darwin_mask_irqs_trace();
 
@@ -308,10 +343,10 @@ static void idle_wait(struct darwin_cpu_timer *state, int cpu)
 	 */
 	memset(&registers, 0, sizeof(registers));
 	if (cpu == 0)
-		handled = darwin_irq_dispatch(0, (unsigned long long)os_nsecs(),
+		handled = darwin_irq_dispatch(0, darwin_poll_nsecs(),
 					      &registers) == DARWIN_IRQ_HANDLED;
 	if (state->active) {
-		now = (unsigned long long)os_nsecs();
+		now = darwin_poll_nsecs();
 		remaining = state->deadline_ns > now ? state->deadline_ns - now : 0;
 		if (!remaining) {
 			timeout = &poll_only;
@@ -386,7 +421,7 @@ static void idle_wait(struct darwin_cpu_timer *state, int cpu)
 	 * path while this CPU processes the completed wait.
 	 */
 	darwin_ipi_idle_end();
-	now = (unsigned long long)os_nsecs();
+	now = darwin_poll_nsecs();
 	if (state->active)
 		fire_timer = consume_expired_timer(state, now);
 	if (cpu == 0)
@@ -419,7 +454,7 @@ static void idle_wait(struct darwin_cpu_timer *state, int cpu)
 	 * it does no work.
 	 */
 	memset(&registers, 0, sizeof(registers));
-	darwin_irq_dispatch(cpu, (unsigned long long)os_nsecs(), &registers);
+	darwin_irq_dispatch(cpu, darwin_poll_nsecs(), &registers);
 }
 
 void os_idle_sleep(void)

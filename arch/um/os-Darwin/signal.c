@@ -134,7 +134,7 @@ static void run_timer(ucontext_t *context)
 	/* Darwin has no epoll-compatible SIGIO ownership.  Poll registered
 	 * descriptors at the timer boundary before advancing the clock.
 	 */
-	darwin_irq_dispatch(uml_curr_cpu(), (unsigned long long)os_nsecs(),
+	darwin_irq_dispatch(uml_curr_cpu(), darwin_poll_nsecs(),
 			    &registers);
 	timer_handler(SIGALRM, NULL, &registers);
 }

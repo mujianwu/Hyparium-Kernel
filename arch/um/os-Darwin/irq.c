@@ -274,7 +274,7 @@ static void *notification_thread(void *unused)
 			timeout = &wait;
 		} else if (unserved) {
 			wait = relative_time(late_at,
-					     (unsigned long long)os_nsecs());
+					     darwin_poll_nsecs());
 			timeout = &wait;
 		}
 		count = kevent(parked ? park_kqueue : notification_kqueue,
@@ -289,7 +289,7 @@ static void *notification_thread(void *unused)
 			if (events[index].filter == EVFILT_USER &&
 			    events[index].ident == DARWIN_NOTIFICATION_STOP_IDENT)
 				return NULL;
-		now = (unsigned long long)os_nsecs();
+		now = darwin_poll_nsecs();
 		waited = parked;
 		if (parked) {
 			/* An event is CPU0's idle entry, which has cleared

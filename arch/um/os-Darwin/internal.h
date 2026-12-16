@@ -53,6 +53,8 @@ static inline void darwin_unblock_signals_trace(void)
 	unblock_signals();
 }
 
+int darwin_clock_init(void);
+unsigned long long darwin_poll_nsecs(void);
 int darwin_task_shutdown_requested(void);
 int darwin_reserve_embedded_thread(void);
 void darwin_release_embedded_thread(void);
