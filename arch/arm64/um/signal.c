@@ -237,6 +237,9 @@ SYSCALL_DEFINE0(rt_sigreturn)
 	struct uml_arm64_rt_sigframe __user *frame;
 	sigset_t set;
 
+	/* The handler's own calls are not for restart_syscall to continue. */
+	current->restart_block.fn = do_no_restart_syscall;
+
 	if (PT_REGS_SP(regs) & 15)
 		goto bad_frame;
 	frame = (void __user *)PT_REGS_SP(regs);

@@ -40,6 +40,8 @@ enum {
  * call at the next entry stop.
  */
 #define PT_REGS_RESTORE_SYSCALL_NR(state) ((void)0)
+/* As forget_syscall() of native arm64. */
+#define PT_REGS_FORGET_SYSCALL(state) (PT_REGS_SYSCALL_NR(state) = -1)
 #define PT_REGS_SYSCALL_RET(state) PT_REGS_X(state, 0)
 
 #define PT_REGS_SET_SYSCALL_RETURN(state, result) \

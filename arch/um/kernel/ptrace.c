@@ -164,7 +164,6 @@ int syscall_trace_enter(struct pt_regs *regs)
 
 void syscall_trace_leave(struct pt_regs *regs)
 {
-	int ptraced = current->ptrace;
 	unsigned long saved;
 
 	audit_syscall_exit(regs);
@@ -182,7 +181,4 @@ void syscall_trace_leave(struct pt_regs *regs)
 	saved = UPT_SYSCALL_STOP_BEGIN(&regs->regs, 1);
 	ptrace_report_syscall_exit(regs, 0);
 	UPT_SYSCALL_STOP_END(&regs->regs, saved);
-	/* force do_signal() --> is_syscall() */
-	if (ptraced & PT_PTRACED)
-		set_thread_flag(TIF_SIGPENDING);
 }

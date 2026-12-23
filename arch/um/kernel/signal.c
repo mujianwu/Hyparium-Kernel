@@ -35,6 +35,15 @@
 	(PT_REGS_ORIG_SYSCALL(regs) = PT_REGS_SYSCALL_NR(regs))
 #endif
 
+/*
+ * Forgets the number of a call that nothing can start again any more.  A port
+ * whose tracers read the number by itself (arm64's NT_ARM_SYSTEM_CALL), which
+ * is -1 natively once signals are handled, defines the macro.
+ */
+#ifndef PT_REGS_FORGET_SYSCALL
+#define PT_REGS_FORGET_SYSCALL(regs) do { } while (0)
+#endif
+
 EXPORT_SYMBOL(block_signals);
 EXPORT_SYMBOL(unblock_signals);
 
@@ -62,6 +71,19 @@ void um_trace_signals_off(void)
 {
 	if (current_thread_info())
 		trace_hardirqs_off();
+}
+
+static bool syscall_may_restart(struct pt_regs *regs)
+{
+	switch (PT_REGS_SYSCALL_RET(regs)) {
+	case -ERESTART_RESTARTBLOCK:
+	case -ERESTARTNOHAND:
+	case -ERESTARTSYS:
+	case -ERESTARTNOINTR:
+		return true;
+	default:
+		return false;
+	}
 }
 
 /*
@@ -97,6 +119,11 @@ static void handle_signal(struct ksignal *ksig, struct pt_regs *regs)
 			PT_REGS_RESTORE_SYSCALL_NR(regs);
 			break;
 		}
+		/*
+		 * Once is all: a second signal, or the SIGSEGV for a frame
+		 * that cannot be written, finds no call.
+		 */
+		PT_REGS_FORGET_SYSCALL(regs);
 	}
 
 	sp = user_stack_pointer(regs);
@@ -117,6 +144,10 @@ void do_signal(struct pt_regs *regs)
 {
 	struct ksignal ksig;
 	int handled_sig = 0;
+
+	/* A call that will not start again is over before a tracer looks. */
+	if (!syscall_may_restart(regs))
+		PT_REGS_FORGET_SYSCALL(regs);
 
 	while (get_signal(&ksig)) {
 		handled_sig = 1;
@@ -140,6 +171,7 @@ void do_signal(struct pt_regs *regs)
 			PT_REGS_RESTART_SYSCALL(regs);
 			break;
 		}
+		PT_REGS_FORGET_SYSCALL(regs);
 	}
 
 	/*
