@@ -87,7 +87,9 @@ config CRC64_ARCH
 
 config CRC_OPTIMIZATIONS
 	bool "Enable optimized CRC implementations" if EXPERT
-	depends on !UML
+	# UML on an arm64 host has its own CRC32 routines in um/crc32.h, whose
+	# instructions Armv8.1 makes mandatory.
+	depends on !UML || UML_ARM64
 	default y
 	help
 	  Disabling this option reduces code size slightly by disabling the
