@@ -56,11 +56,9 @@
 /*
  * As in el0_svc_common(), the system call number is an int and -1
  * (NO_SYSCALL) is the one number handle_syscall() presets x0 for.  A tracer
- * or seccomp that sets it skips the call and leaves x0 as it wrote it; any
- * other number the kernel has no call for returns -ENOSYS.
+ * or seccomp that sets it skips the call and leaves x0 as it wrote it.
  */
 #define UPT_SYSCALL_PRESET_ENOSYS(regs) ((int)UPT_SYSCALL_NR(regs) == -1)
-#define UPT_SYSCALL_REPORT_ENOSYS(regs, nr) ((nr) != -1)
 
 struct uml_pt_regs {
 	unsigned long gp[MAX_REG_NR];

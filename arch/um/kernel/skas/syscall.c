@@ -47,18 +47,13 @@
  *   UPT_SYSCALL_PRESET_ENOSYS(r)	whether the return register holds
  *					-ENOSYS until the call sets it, as it
  *					does on x86 (the default)
- *   UPT_SYSCALL_REPORT_ENOSYS(r, nr)	whether a number the kernel has no
- *					call for returns -ENOSYS here, because
- *					nothing preset it (the default is no)
  *
  * The number -1 is the one a tracer or seccomp sets to skip a call and leave
  * the return register as it is, so such a port presets it for -1 alone.
+ * Every other number the kernel has no call for returns -ENOSYS.
  */
 #ifndef UPT_SYSCALL_PRESET_ENOSYS
 #define UPT_SYSCALL_PRESET_ENOSYS(r) 1
-#endif
-#ifndef UPT_SYSCALL_REPORT_ENOSYS
-#define UPT_SYSCALL_REPORT_ENOSYS(r, nr) 0
 #endif
 
 void handle_syscall(struct uml_pt_regs *r)
@@ -120,7 +115,7 @@ void handle_syscall(struct uml_pt_regs *r)
 			um_udelay(1);
 			schedule();
 		}
-	} else if (UPT_SYSCALL_REPORT_ENOSYS(r, syscall)) {
+	} else if (syscall != -1) {
 		PT_REGS_SET_SYSCALL_RETURN(regs, -ENOSYS);
 	}
 

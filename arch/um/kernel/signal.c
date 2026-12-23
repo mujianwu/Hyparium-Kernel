@@ -9,6 +9,7 @@
 #include <linux/ftrace.h>
 #include <asm/siginfo.h>
 #include <asm/signal.h>
+#include <asm/syscall.h>
 #include <asm/unistd.h>
 #include <frame_kern.h>
 #include <kern_util.h>
@@ -77,7 +78,7 @@ static void handle_signal(struct ksignal *ksig, struct pt_regs *regs)
 		singlestep = 1;
 
 	/* Did we come from a system call? */
-	if (PT_REGS_SYSCALL_NR(regs) >= 0) {
+	if (syscall_get_nr(current, regs) != -1) {
 		/* If so, check system call restarting.. */
 		switch (PT_REGS_SYSCALL_RET(regs)) {
 		case -ERESTART_RESTARTBLOCK:
@@ -124,7 +125,7 @@ void do_signal(struct pt_regs *regs)
 	}
 
 	/* Did we come from a system call? */
-	if (!handled_sig && (PT_REGS_SYSCALL_NR(regs) >= 0)) {
+	if (!handled_sig && (syscall_get_nr(current, regs) != -1)) {
 		/* Restart the system call - no handlers present */
 		switch (PT_REGS_SYSCALL_RET(regs)) {
 		case -ERESTARTNOHAND:
