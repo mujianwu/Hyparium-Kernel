@@ -377,7 +377,7 @@ static long buffer_op(unsigned long addr, int len, int is_write,
 	/* The native access ignores the top byte, as TBI0 does; access_ok()
 	 * already decided whether this task may pass a tag. */
 	addr = untagged_addr(addr);
-	size = min(PAGE_ALIGN(addr) - addr, (unsigned long) len);
+	size = min(PAGE_SIZE - offset_in_page(addr), (unsigned long) len);
 	remain = len;
 
 	n = do_op_one_page(addr, size, is_write, op, arg);
